@@ -30,12 +30,12 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from datetime import datetime, timedelta, timezone
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -55,7 +55,9 @@ UA = "ai-bot/1.0 (+personal)"
 
 MODEL_URL = ("https://huggingface.co/mradermacher/Qwen2.5-3B-Instruct-abliterated-GGUF"
              "/resolve/main/Qwen2.5-3B-Instruct-abliterated.Q4_K_M.gguf")
-LLAMA_RELEASE_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+LLAMA_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
+LLAMA_PINNED_URL = ("https://github.com/ggml-org/llama.cpp/releases/download/"
+                    "b13132/llama-b13132-bin-ubuntu-x64.tar.gz")
 
 DEFAULT_CONFIG = {
     "LOCAL_MODEL": "1",
@@ -118,34 +120,59 @@ def download_file(url, dest, label):
     log("%s下载完成（%.1f MB）" % (label, done / (1 << 20)))
 
 
+def find_llama_asset_url():
+    """在 llama.cpp 最近几个发行版里找纯 CPU 的 ubuntu-x64 包（tar.gz）。
+
+    注意：/releases/latest 可能指向没有二进制的版本（如 UI 版），
+    所以查列表；且官方包名是 ...-bin-ubuntu-x64.tar.gz，
+    以这个结尾匹配可以避开 cuda/vulkan 等变体。API 失败时用固定版本兜底。
+    """
+    try:
+        req = urllib.request.Request(LLAMA_RELEASES_API, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            releases = json.loads(resp.read().decode("utf-8", "replace"))
+        for rel in releases:
+            for a in rel.get("assets", []):
+                name = a.get("name", "")
+                if name.endswith("bin-ubuntu-x64.tar.gz"):
+                    return a["browser_download_url"]
+        log("发行列表里没找到 ubuntu-x64 包，改用固定版本。")
+    except Exception as e:
+        log("查询 llama.cpp 发行版失败（%s），改用固定版本。" % e)
+    return LLAMA_PINNED_URL
+
+
 def ensure_llama_server():
     """准备 llama-server 二进制和模型文件，返回启动命令列表。"""
     if not os.path.exists(LLAMA_BIN):
         log("未找到 llama-server，下载 llama.cpp 官方预编译包……")
-        req = urllib.request.Request(LLAMA_RELEASE_API, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            rel = json.loads(resp.read().decode("utf-8", "replace"))
-        asset = None
-        for a in rel.get("assets", []):
-            if "bin-ubuntu-x64" in a.get("name", "") and a["name"].endswith(".zip"):
-                asset = a
-                break
-        if not asset:
-            raise RuntimeError("llama.cpp 最新版里没找到 ubuntu-x64 预编译包")
-        zip_path = os.path.join(BASE_DIR, "llama.zip")
-        download_file(asset["browser_download_url"], zip_path, "llama.cpp")
+        url = find_llama_asset_url()
+        tar_path = os.path.join(BASE_DIR, "llama.tar.gz")
+        download_file(url, tar_path, "llama.cpp")
         os.makedirs(LLAMA_DIR, exist_ok=True)
-        with zipfile.ZipFile(zip_path) as z:
-            for name in z.namelist():
-                if name.endswith("llama-server"):
-                    with z.open(name) as src, open(LLAMA_BIN, "wb") as dst:
+        with tarfile.open(tar_path) as t:
+            members = t.getmembers()
+            for m in members:  # 第一遍：普通文件（llama-server 和 .so 真身）
+                base = os.path.basename(m.name)
+                if not m.isfile() or not base:
+                    continue
+                if base == "llama-server" or base.endswith(".so") or ".so." in base:
+                    src = t.extractfile(m)
+                    if src is None:
+                        continue
+                    with open(os.path.join(LLAMA_DIR, base), "wb") as dst:
                         dst.write(src.read())
-                elif name.endswith(".so") or ".so." in name:
-                    target = os.path.join(LLAMA_DIR, os.path.basename(name))
-                    with z.open(name) as src, open(target, "wb") as dst:
+            for m in members:  # 第二遍：.so 软链接名补成目标文件的副本
+                base = os.path.basename(m.name)
+                if not (m.issym() or m.islnk()) or not base:
+                    continue
+                dest = os.path.join(LLAMA_DIR, base)
+                target = os.path.join(LLAMA_DIR, os.path.basename(m.linkname or ""))
+                if not os.path.exists(dest) and os.path.exists(target):
+                    with open(target, "rb") as src, open(dest, "wb") as dst:
                         dst.write(src.read())
         os.chmod(LLAMA_BIN, 0o755)
-        os.remove(zip_path)
+        os.remove(tar_path)
         log("llama-server 已就位。")
     if not os.path.exists(MODEL_FILE):
         download_file(MODEL_URL, MODEL_FILE, "模型（约 2 GB，第一次启动才下）")
