@@ -1,0 +1,7 @@
+# 机器人接口模式配置（放到 ai_bot.py 同目录，改完重启生效）
+# 当前预设：Hugging Face 上实测可达的无审查大模型 Space（Gemma-4 31B abliterated）
+# 只差 API_KEY：填你自己 Hugging Face 账号的 Read token（免费账号每天 5 分钟 GPU 额度）
+LOCAL_MODEL=0
+BASE_URL=https://markpaulm-gemma-4-31b-it-abliterated.hf.space/v1
+API_KEY=
+MODEL=huihui-ai/Huihui-gemma-4-31B-it-abliterated
